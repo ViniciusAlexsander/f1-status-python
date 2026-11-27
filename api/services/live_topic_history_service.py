@@ -2,6 +2,7 @@ import asyncio
 from copy import deepcopy
 import json
 import logging
+import zlib
 from typing import Any
 
 from redis.asyncio import Redis
@@ -11,11 +12,13 @@ from api.domain.livetiming_signalrcore_client import (
     LiveTimingEvent,
     LivetimingSignalrcoreClient,
 )
+from api.domain.position_payload import decode_z_payload
 from api.services.live_timing_cache import LiveTimingCache
 
 logger = logging.getLogger(__name__)
 HISTORY_QUEUE_SIZE = 10000
-SKIP_HISTORY_TOPICS = frozenset({"Position.z", "CarData.z"})
+POSITION_HISTORY_MAXLEN = 1000
+SKIP_HISTORY_TOPICS = frozenset({"CarData.z"})
 SNAPSHOT_TOPICS = frozenset(
     {
         "ExtrapolatedClock",
@@ -78,9 +81,20 @@ class LiveTopicHistoryService:
         if event.topic in SKIP_HISTORY_TOPICS:
             return ""
 
+        payload = event.raw_payload
+        if event.topic == "Position.z":
+            try:
+                payload = decode_z_payload(event.raw_payload)
+            except (ValueError, TypeError, json.JSONDecodeError, zlib.error):
+                logger.warning(
+                    "Could not decode compressed live topic payload: %s",
+                    event.topic,
+                )
+                return ""
+
         envelope = {
             "topic": event.topic,
-            "payload": event.raw_payload,
+            "payload": payload,
             "receivedAt": event.received_at.isoformat(),
             "isSnapshot": event.is_snapshot,
             "sessionId": event.session_id,
@@ -88,9 +102,17 @@ class LiveTopicHistoryService:
         if event.topic in SNAPSHOT_TOPICS:
             await self._save_latest_snapshot(event, envelope)
 
+        xadd_kwargs: dict[str, Any] = {}
+        if event.topic == "Position.z":
+            xadd_kwargs = {
+                "maxlen": POSITION_HISTORY_MAXLEN,
+                "approximate": True,
+            }
+
         return await self.redis.xadd(
             self._history_key(event.topic),
             {"event": json.dumps(envelope, separators=(",", ":"))},
+            **xadd_kwargs,
         )
 
     async def _save_latest_snapshot(

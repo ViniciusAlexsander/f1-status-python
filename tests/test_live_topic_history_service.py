@@ -3,7 +3,11 @@ import unittest
 from datetime import datetime, timezone
 
 from api.domain.livetiming_signalrcore_client import LiveTimingEvent
-from api.services.live_topic_history_service import LiveTopicHistoryService
+from api.services.live_topic_history_service import (
+    POSITION_HISTORY_MAXLEN,
+    LiveTopicHistoryService,
+)
+from tests.test_position_payload import POSITION, _raw_deflate
 
 
 class FakeRedis:
@@ -20,8 +24,21 @@ class FakeRedis:
     async def publish(self, channel: str, value: str) -> None:
         return None
 
-    async def xadd(self, key: str, fields: dict[str, str]) -> str:
-        self.streams.append(fields)
+    async def xadd(
+        self,
+        key: str,
+        fields: dict[str, str],
+        maxlen: int | None = None,
+        approximate: bool = False,
+    ) -> str:
+        self.streams.append(
+            {
+                "key": key,
+                "fields": fields,
+                "maxlen": maxlen,
+                "approximate": approximate,
+            }
+        )
         return "1-0"
 
 
@@ -158,7 +175,7 @@ class LiveTopicHistoryServiceTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(snapshot["payload"]["Messages"], messages)
 
-    async def test_skips_compressed_position_history(self) -> None:
+    async def test_saves_decoded_position_history(self) -> None:
         redis = FakeRedis()
         service = LiveTopicHistoryService(FakeLiveTimingClient(), redis)
         event_id = await service.save_event(
@@ -166,7 +183,32 @@ class LiveTopicHistoryServiceTest(unittest.IsolatedAsyncioTestCase):
                 topic="Position.z",
                 payload="compressed",
                 received_at=datetime(2026, 10, 30, tzinfo=timezone.utc),
-                raw_payload="compressed",
+                raw_payload=_raw_deflate(POSITION),
+            )
+        )
+        self.assertEqual(event_id, "1-0")
+        self.assertEqual(len(redis.streams), 1)
+        saved = redis.streams[0]
+        self.assertEqual(saved["key"], "live_timing:history:Position.z")
+        self.assertEqual(saved["maxlen"], POSITION_HISTORY_MAXLEN)
+        self.assertTrue(saved["approximate"])
+        envelope = json.loads(saved["fields"]["event"])
+        self.assertEqual(envelope["payload"], POSITION)
+        self.assertEqual(len(envelope["payload"]["Position"]), 2)
+        self.assertEqual(
+            envelope["payload"]["Position"][0]["Entries"]["16"]["Z"],
+            1,
+        )
+
+    async def test_skips_invalid_compressed_position_history(self) -> None:
+        redis = FakeRedis()
+        service = LiveTopicHistoryService(FakeLiveTimingClient(), redis)
+        event_id = await service.save_event(
+            LiveTimingEvent(
+                topic="Position.z",
+                payload="%%%",
+                received_at=datetime(2026, 10, 30, tzinfo=timezone.utc),
+                raw_payload="%%%",
             )
         )
         self.assertEqual(event_id, "")
